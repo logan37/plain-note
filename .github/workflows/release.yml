@@ -1,0 +1,137 @@
+name: Release
+
+# Releases a version once: when the version in src-tauri/tauri.conf.json has no v<version> tag yet
+# (bump it, push to main), or by hand. Builds the Windows installers and the arm64 Android APK, signs
+# the APK with the project key from the ANDROID_KEYSTORE and ANDROID_KEYSTORE_PASSWORD secrets, and
+# names the files as the README and the IzzyOnDroid recipe expect.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE", "fastlane/**", "fdroid/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      new: ${{ steps.check.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          if gh release view "v$version" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version is already released, nothing to do."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run tauri build -- --bundles msi,nsis
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+
+  android:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Build the arm64 APK
+        run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          npx tauri android init --ci
+          node scripts/sync-android-icons.mjs
+          npm run android:build
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Add the ANDROID_KEYSTORE (base64 of plain-note.keystore) and ANDROID_KEYSTORE_PASSWORD secrets"
+            exit 1
+          fi
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/plain-note.keystore"
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*arm64*release*.apk' | head -n 1)
+          "$tools/zipalign" -p 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/plain-note.keystore" --ks-key-alias plainnote \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+            --out "plain-note_${VERSION}_arm64-v8a.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify "plain-note_${VERSION}_arm64-v8a.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: plain-note_*_arm64-v8a.apk
+
+  publish:
+    needs: [version, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags, for the change list
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # Android version code as Tauri makes it: 0.1.0 -> 1000. The store changelog doubles as the notes.
+          code=$(echo "$VERSION" | awk -F. '{ print $1 * 1000000 + $2 * 1000 + $3 }')
+          changelog="fastlane/metadata/android/en-US/changelogs/$code.txt"
+          last=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          if [ -f "$changelog" ]; then
+            cp "$changelog" notes.md
+          elif [ -n "$last" ]; then
+            git log --no-merges --format='* %s' "$last..HEAD" > notes.md
+          else
+            echo "* First release." > notes.md
+          fi
+          find assets -type f -print0 | xargs -0 gh release create "v$VERSION" --target "$GITHUB_SHA" \
+            --title "Plain Note $VERSION" --notes-file notes.md
